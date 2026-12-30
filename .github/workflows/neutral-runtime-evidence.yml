@@ -1,0 +1,189 @@
+name: Neutral runtime evidence (public fixture only)
+'on':
+  workflow_dispatch:
+    inputs:
+      challenge:
+        description: "Fresh public random challenge (64 lowercase hex characters; never a secret)"
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: neutral-runtime-evidence
+  cancel-in-progress: false
+jobs:
+  evidence:
+    if: github.repository == 'UtaHackers/ubuntu-package-evidence' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Run fixed neutral probes
+        env:
+          NEUTRAL_CHALLENGE: ${{ inputs.challenge }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          /usr/bin/python3 -IBS - <<'PYCODE'
+          # Neutral synthetic inputs only. No repository checkout or application data.
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          def canonical(obj):
+              return (json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+
+          def check(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def measure(env, target):
+              checks = {}
+              def record(name, fn):
+                  try:
+                      details = fn()
+                      checks[name] = {"status": "PASS", "measurement": details}
+                  except Exception as exc:
+                      checks[name] = {"status": "FAIL", "measurement": type(exc).__name__}
+              challenge = env["NEUTRAL_CHALLENGE"]
+              check(re.fullmatch(r"[a-f0-9]{64}", challenge), "challenge format")
+              identity = {k:env[k] for k in ("GITHUB_REPOSITORY","GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_REF","GITHUB_EVENT_NAME","RUNNER_ENVIRONMENT","RUNNER_ARCH","RUNNER_OS")}
+              check(identity["GITHUB_REPOSITORY"]=="UtaHackers/ubuntu-package-evidence", "repo")
+              check(identity["GITHUB_REF"]=="refs/heads/main" and identity["GITHUB_EVENT_NAME"]=="workflow_dispatch", "event")
+              check(identity["RUNNER_ENVIRONMENT"]=="github-hosted" and identity["RUNNER_ARCH"]=="X64" and identity["RUNNER_OS"]=="Linux", "runner identity")
+              check(re.fullmatch(r"[a-f0-9]{40}", identity["GITHUB_SHA"]), "commit")
+              check(all(re.fullmatch(r"[1-9][0-9]*", identity[k]) for k in ("GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT")), "run identity")
+              empty_env={"PATH":"/usr/bin:/bin", "LANG":"C", "LC_ALL":"C"}
+              python="/usr/bin/python3"
+              def clean_environment():
+                  code="import os,json;print(json.dumps(sorted(os.environ)))"
+                  p=subprocess.run([python,"-IBS","-c",code],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=5)
+                  keys=json.loads(p.stdout)
+                  check(keys==sorted(empty_env), "unexpected environment")
+                  return {"names":keys}
+              record("CLEAN_CHILD_ENV", clean_environment)
+              def namespace():
+                  with socket.socket() as host:
+                      host.bind(("127.0.0.1",0))
+                      host.listen(1)
+                      port=host.getsockname()[1]
+                      with socket.create_connection(("127.0.0.1",port),timeout=1): pass
+                      conn,_=host.accept()
+                      conn.close()
+                      code="""import json,os,socket,sys
+          result={"different_namespace":os.readlink("/proc/self/ns/net")!=sys.argv[1],"interfaces":sorted(line.split(":",1)[0].strip() for line in open("/proc/net/dev") if ":" in line),"host_loopback_unreachable":False}
+          try:
+              with socket.create_connection(("127.0.0.1",int(sys.argv[2])),timeout=1): pass
+          except OSError:
+              result["host_loopback_unreachable"]=True
+          print(json.dumps(result))
+          """
+                      p=subprocess.run(["/usr/bin/unshare","--user","--map-root-user","--net",python,"-IBS","-c",code,os.readlink("/proc/self/ns/net"),str(port)],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,timeout=8)
+                      if p.returncode!=0:
+                          checks["NET_NAMESPACE"]={"status":"BLOCKED","measurement":{"exit_code":p.returncode,"probe":"unshare or isolated probe exited nonzero"}}
+                          return
+                      result=json.loads(p.stdout)
+                      check(result["different_namespace"] and result["interfaces"]==["lo"] and result["host_loopback_unreachable"],"namespace isolation")
+                      checks["NET_NAMESPACE"]={"status":"PASS","measurement":result}
+              try:
+                  namespace()
+              except Exception as exc:
+                  checks["NET_NAMESPACE"]={"status":"FAIL","measurement":type(exc).__name__}
+              def limits():
+                  def restrict():
+                      resource.setrlimit(resource.RLIMIT_CPU,(2,2))
+                      resource.setrlimit(resource.RLIMIT_NOFILE,(32,32))
+                      resource.setrlimit(resource.RLIMIT_AS,(128*1024*1024,128*1024*1024))
+                  code="import json,resource; print(json.dumps([list(resource.getrlimit(x)) for x in (resource.RLIMIT_CPU,resource.RLIMIT_NOFILE,resource.RLIMIT_AS)]))"
+                  p=subprocess.run([python,"-IBS","-c",code],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=5,preexec_fn=restrict)
+                  got=json.loads(p.stdout)
+                  check(got==[[2,2],[32,32],[134217728,134217728]],"limits")
+                  return {"cpu_seconds":2,"nofile":32,"address_space_bytes":134217728}
+              record("RESOURCE_LIMITS",limits)
+              def deadline():
+                  p=subprocess.Popen([python,"-IBS","-c","import time; time.sleep(30)"],env=empty_env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                  timed_out=False
+                  try:
+                      p.wait(timeout=0.5)
+                  except subprocess.TimeoutExpired:
+                      timed_out=True
+                      os.killpg(p.pid,signal.SIGKILL)
+                  finally:
+                      if p.poll() is None:
+                          os.killpg(p.pid,signal.SIGKILL)
+                      p.wait(timeout=5)
+                  check(timed_out and p.returncode==-signal.SIGKILL,"deadline")
+                  try:
+                      os.killpg(p.pid,0)
+                  except ProcessLookupError:
+                      return {"deadline_triggered":True,"child_reaped":True,"process_group_gone":True}
+                  raise RuntimeError("process group still exists")
+              record("DEADLINE_CLEANUP",deadline)
+              def digest_check():
+                  data=canonical({"fixture":"neutral-counter","challenge":challenge,"observations":[1,2,3]})
+                  digest=hashlib.sha256(data).hexdigest()
+                  check(digest!=hashlib.sha256(data+b" ").hexdigest(),"tamper")
+                  return {"fixture_sha256":digest,"tamper_rejected":True}
+              record("DIGEST_TAMPER",digest_check)
+              output={"schema":"neutral.runtime.evidence.v1","purpose":"GENERIC_TEST_EVIDENCE_ONLY","authority":"NONE","fixture_only":True,"challenge":challenge,"identity":identity,"observed_at_utc":dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),"tools":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (python,"/usr/bin/unshare")},"checks":checks}
+              target.write_bytes(canonical(output))
+              return output
+
+          if __name__=="__main__":
+              measure(os.environ, Path("neutral-evidence.json"))
+          PYCODE
+      - name: Sign generic evidence provenance (not application authorization)
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: neutral-evidence.json
+          create-storage-record: false
+      - name: Retain detached bundle and check provenance
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE_PATH"
+          cp -- "$BUNDLE_PATH" neutral-evidence.sigstore.json
+          gh attestation verify neutral-evidence.json --bundle neutral-evidence.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --source-ref refs/heads/main \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/neutral-runtime-evidence.yml" \
+            --deny-self-hosted-runners
+      - name: Export exactly the two public evidence files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: neutral-runtime-evidence
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            neutral-evidence.json
+            neutral-evidence.sigstore.json
+      - name: Refuse success when a neutral probe is blocked or failed
+        shell: bash
+        run: |
+          /usr/bin/python3 -IBS - <<'PYCODE'
+          import json
+          from pathlib import Path
+          d=json.loads(Path("neutral-evidence.json").read_text())
+          for k,v in d["checks"].items(): print(k, v["status"])
+          if not all(v["status"]=="PASS" for v in d["checks"].values()):
+              raise SystemExit("NEUTRAL_RUNTIME_PROBES_INCOMPLETE")
+          print("NEUTRAL_RUNTIME_EVIDENCE_PASS_ONLY")
+          PYCODE
