@@ -1,0 +1,248 @@
+name: Neutral runtime evidence v2 (Docker none, public fixture only)
+'on':
+  workflow_dispatch:
+    inputs:
+      challenge:
+        description: "Fresh public random challenge (64 lowercase hex characters; never a secret)"
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: neutral-runtime-evidence-v2
+  cancel-in-progress: false
+jobs:
+  evidence:
+    if: github.repository == 'UtaHackers/ubuntu-package-evidence' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Run fixed neutral probes
+        env:
+          NEUTRAL_CHALLENGE: ${{ inputs.challenge }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          /usr/bin/python3 -IBS - <<'PYCODE'
+          # Neutral synthetic inputs only. No repository checkout or application data.
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          NET_SOURCE = '#define _GNU_SOURCE\n#include <arpa/inet.h>\n#include <errno.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/statvfs.h>\n#include <sys/time.h>\n#include <unistd.h>\n#include <ctype.h>\n\nstatic void need(int ok, const char *what) {\n    if (!ok) { fprintf(stderr, "probe refused: %s\\n", what); exit(2); }\n}\nint main(int argc, char **argv) {\n    need(argc==3,"arguments");\n    char *end; long port=strtol(argv[2],&end,10);\n    need(*end==0 && port>0 && port<=65535,"port");\n    need(getuid()==65534 && geteuid()==65534 && getgid()==65534 && getegid()==65534,"nonroot");\n    char ns[128]={0}; ssize_t n=readlink("/proc/self/ns/net",ns,sizeof(ns)-1);\n    need(n>0 && n<(ssize_t)sizeof(ns)-1 && strcmp(ns,argv[1])!=0,"network namespace");\n    FILE *f=fopen("/proc/net/dev","r"); need(f!=NULL,"interfaces");\n    char line[1024]; int interfaces=0;\n    while(fgets(line,sizeof line,f)) {\n        char *colon=strchr(line,\':\'); if(!colon) continue;\n        *colon=0; char *name=line; while(isspace((unsigned char)*name)) name++;\n        char *e=colon; while(e>name && isspace((unsigned char)e[-1])) *--e=0;\n        need(strcmp(name,"lo")==0,"unexpected interface"); interfaces++;\n    }\n    fclose(f); need(interfaces==1,"only loopback");\n    f=fopen("/proc/net/route","r"); need(f!=NULL,"IPv4 route");\n    need(fgets(line,sizeof line,f)!=NULL,"route header");\n    while(fgets(line,sizeof line,f)) {\n        for(char *p=line;*p;p++) need(isspace((unsigned char)*p)!=0,"route present");\n    }\n    fclose(f);\n    struct statvfs fs; need(statvfs("/",&fs)==0 && (fs.f_flag&ST_RDONLY),"read-only rootfs");\n    f=fopen("/proc/self/status","r");need(f!=NULL,"process controls");\n    int eff=0,prm=0,bnd=0,nnp=0,sec=0;\n    while(fgets(line,sizeof line,f)){\n        unsigned long long cap; int num;\n        if(sscanf(line,"CapEff: %llx",&cap)==1)eff=(cap==0);\n        if(sscanf(line,"CapPrm: %llx",&cap)==1)prm=(cap==0);\n        if(sscanf(line,"CapBnd: %llx",&cap)==1)bnd=(cap==0);\n        if(sscanf(line,"NoNewPrivs: %d",&num)==1)nnp=(num==1);\n        if(sscanf(line,"Seccomp: %d",&num)==1)sec=(num==2);\n    }\n    fclose(f); need(eff&&prm&&bnd&&nnp&&sec,"caps/nnp/seccomp");\n    f=fopen("/proc/self/attr/current","r");need(f!=NULL,"AppArmor status");\n    need(fgets(line,sizeof line,f)!=NULL && strstr(line,"(enforce)")!=NULL,"AppArmor enforcing");fclose(f);\n    int fd=socket(AF_INET,SOCK_STREAM,0);need(fd>=0,"TCP socket available");\n    struct timeval tv={2,0};need(setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv)==0,"socket timeout");\n    struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons((unsigned short)port);\n    need(inet_pton(AF_INET,"127.0.0.1",&a.sin_addr)==1,"loopback");\n    int ret=connect(fd,(struct sockaddr *)&a,sizeof a);int err=errno;close(fd);\n    need(ret==-1 && err==ECONNREFUSED,"host loopback denial");\n    puts("{\\"different_namespace\\":true,\\"interfaces\\":[\\"lo\\"],\\"host_loopback_unreachable\\":true,\\"ipv4_routes_empty\\":true,\\"nonroot\\":true,\\"rootfs_readonly\\":true,\\"capabilities_zero\\":true,\\"no_new_privileges\\":true,\\"seccomp_filter\\":true,\\"apparmor_enforcing\\":true}");\n    return 0;\n}\n'
+
+          def canonical(obj):
+              return (json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+
+          def check(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def measure(env, target):
+              checks = {}
+              def record(name, fn):
+                  try:
+                      details = fn()
+                      checks[name] = {"status": "PASS", "measurement": details}
+                  except Exception as exc:
+                      checks[name] = {"status": "FAIL", "measurement": {"error_type":type(exc).__name__,"stage":str(exc)[:160]} if isinstance(exc,RuntimeError) else {"error_type":type(exc).__name__}}
+              challenge = env["NEUTRAL_CHALLENGE"]
+              check(re.fullmatch(r"[a-f0-9]{64}", challenge), "challenge format")
+              identity = {k:env[k] for k in ("GITHUB_REPOSITORY","GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_REF","GITHUB_EVENT_NAME","RUNNER_ENVIRONMENT","RUNNER_ARCH","RUNNER_OS")}
+              check(identity["GITHUB_REPOSITORY"]=="UtaHackers/ubuntu-package-evidence", "repo")
+              check(identity["GITHUB_REF"]=="refs/heads/main" and identity["GITHUB_EVENT_NAME"]=="workflow_dispatch", "event")
+              check(identity["RUNNER_ENVIRONMENT"]=="github-hosted" and identity["RUNNER_ARCH"]=="X64" and identity["RUNNER_OS"]=="Linux", "runner identity")
+              check(re.fullmatch(r"[a-f0-9]{40}", identity["GITHUB_SHA"]), "commit")
+              check(all(re.fullmatch(r"[1-9][0-9]*", identity[k]) for k in ("GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT")), "run identity")
+              empty_env={"PATH":"/usr/bin:/bin", "LANG":"C", "LC_ALL":"C"}
+              python="/usr/bin/python3"
+              def clean_environment():
+                  code="import os,json;print(json.dumps(sorted(os.environ)))"
+                  p=subprocess.run([python,"-IBS","-c",code],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=5)
+                  keys=json.loads(p.stdout)
+                  check(keys==sorted(empty_env), "unexpected environment")
+                  return {"names":keys}
+              record("CLEAN_CHILD_ENV", clean_environment)
+              def namespace():
+                  # One reviewed backend. No unshare fallback, pull, sudo or sysctl changes.
+                  docker="/usr/bin/docker"
+                  gcc="/usr/bin/gcc"
+                  c_source=NET_SOURCE
+                  dargs=[docker,"--host","unix:///var/run/docker.sock"]
+                  def run(args, timeout=25):
+                      p=subprocess.run(dargs+args,env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
+                      if p.returncode:
+                          # Never emit raw daemon logs, host paths or environment data.
+                          known=re.search(r"probe refused: ([A-Za-z0-9 /_-]{1,80})",p.stderr.decode("utf-8",errors="replace"))
+                          reason=("; "+known.group(0)) if known else ""
+                          raise RuntimeError("Docker "+"/".join(args[:2])+" exited "+str(p.returncode)+reason)
+                      return p.stdout.decode("utf-8").strip()
+                  def inspect(kind, ident):
+                      vals=json.loads(run([kind,"inspect",ident]))
+                      check(len(vals)==1,"inspect identity")
+                      return vals[0]
+                  with tempfile.TemporaryDirectory(prefix="neutral-net-") as tmp:
+                      root=Path(tmp)
+                      source=root/"probe.c";binary=root/"probe";archive=root/"rootfs.tar"
+                      source.write_text(c_source)
+                      p=subprocess.run([gcc,"-static","-O2","-Wall","-Wextra","-Werror","-o",str(binary),str(source)],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+                      check(p.returncode==0 and binary.is_file(),"static neutral probe build")
+                      import io,tarfile
+                      payload=binary.read_bytes()
+                      with tarfile.open(archive,"w",format=tarfile.USTAR_FORMAT) as tf:
+                          entry=tarfile.TarInfo("probe");entry.size=len(payload);entry.mode=0o555;entry.uid=0;entry.gid=0;entry.mtime=0
+                          tf.addfile(entry,io.BytesIO(payload))
+                      label="neutral.probe.run"
+                      runkey=identity["GITHUB_RUN_ID"]+"-"+identity["GITHUB_RUN_ATTEMPT"]
+                      name="neutral-net-"+runkey
+                      check(not run(["container","ls","-aq","--filter","name=^/"+name+"$"]),"unexpected existing container")
+                      previous=set(run(["image","ls","--no-trunc","-aq"]).splitlines())
+                      img=None;cid=None;owned_image=False;owned_container=False;result=None
+                      try:
+                          img=run(["image","import","--change","LABEL "+label+"="+runkey,str(archive)])
+                          check(re.fullmatch(r"sha256:[a-f0-9]{64}",img) and img not in previous,"new image identity")
+                          im=inspect("image",img)
+                          check(im["Id"]==img and im["Config"]["Labels"]=={label:runkey},"image label")
+                          owned_image=True
+                          check(not im["Config"].get("Env") and not im["Config"].get("Volumes"),"unexpected image config")
+                          with socket.socket() as host:
+                              host.bind(("127.0.0.1",0));host.listen(1);port=host.getsockname()[1]
+                              with socket.create_connection(("127.0.0.1",port),timeout=1): pass
+                              conn,_=host.accept();conn.close()
+                              cid=run(["container","create","--name",name,"--label",label+"="+runkey,"--pull","never",
+                                       "--network","none","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges=true",
+                                       "--user","65534:65534","--ipc","private","--pids-limit","16","--memory","128m","--memory-swap","128m","--cpus","1",
+                                       "--entrypoint","/probe",img,os.readlink("/proc/self/ns/net"),str(port)])
+                              check(re.fullmatch(r"[a-f0-9]{64}",cid),"container ID")
+                              before=inspect("container",cid)
+                              check(before["Id"]==cid and before["Image"]==img and before["Name"]=="/"+name and before["Config"]["Labels"].get(label)==runkey,"container ownership")
+                              owned_container=True
+                              h=before["HostConfig"]
+                              check(h["NetworkMode"]=="none" and h["ReadonlyRootfs"] is True and h["Privileged"] is False,"container boundary")
+                              check(h["CapDrop"]==["ALL"] and not h.get("CapAdd") and h["SecurityOpt"] in (["no-new-privileges=true"],["no-new-privileges"]),"privileges")
+                              check(h["IpcMode"]=="private" and h.get("PidMode","") not in ("host",) and h.get("UTSMode","") not in ("host",) and not str(h.get("PidMode","")).startswith("container:"),"namespaces")
+                              check(h["PidsLimit"]==16 and h["Memory"]==134217728 and h["MemorySwap"]==134217728 and h["NanoCpus"]==1000000000,"container limits")
+                              check(not before["Mounts"] and not h.get("Binds") and not h.get("Devices") and not h.get("PortBindings") and before["Config"]["User"]=="65534:65534","mounts/devices/ports/user")
+                              
+                              check(all(e.split("=",1)[0] in {"PATH","HOME","HOSTNAME","LANG","LC_ALL"} for e in before["Config"].get("Env") or []),"container environment")
+                              observed=json.loads(run(["container","start","--attach",cid],timeout=15))
+                              expected={"different_namespace":True,"interfaces":["lo"],"host_loopback_unreachable":True,"ipv4_routes_empty":True,"nonroot":True,"rootfs_readonly":True,"capabilities_zero":True,"no_new_privileges":True,"seccomp_filter":True,"apparmor_enforcing":True}
+                              check(canonical(observed)==canonical(expected),"unexpected neutral probe result")
+                              after=inspect("container",cid)
+                              check(after["Id"]==cid and after["State"]["Running"] is False and after["State"]["ExitCode"]==0 and not after["State"]["OOMKilled"],"child exit")
+                              check(set(after["NetworkSettings"]["Networks"])=={"none"},"Docker active network")
+                              check(after.get("AppArmorProfile") not in (None,"","unconfined"),"default AppArmor profile not established")
+                              result={"backend":"docker-none-local-static-fixture-v1",**observed,"docker_config_verified":True,"memory_bytes":134217728,"pids_limit":16,"cpu_nano":1000000000,"swap_extra_bytes":0,"apparmor_profile_enforced":True,"probe_sha256":hashlib.sha256(payload).hexdigest(),"rootfs_tar_sha256":hashlib.sha256(archive.read_bytes()).hexdigest()}
+                      finally:
+                          if owned_container:
+                              observed_container=inspect("container",cid)
+                              check(observed_container["Id"]==cid and observed_container["Config"]["Labels"].get(label)==runkey,"cleanup identity")
+                              run(["container","rm","-f",cid])
+                              check(cid not in run(["container","ls","--no-trunc","-aq"]).splitlines(),"container remains")
+                          if owned_image:
+                              check(inspect("image",img)["Config"]["Labels"]=={label:runkey},"image cleanup identity")
+                              run(["image","rm",img])
+                              check(img not in run(["image","ls","--no-trunc","-aq"]).splitlines(),"image remains")
+                      check(result is not None and owned_container and owned_image,"incomplete namespace probe")
+                      result["owned_resources_removed"]=True
+                      return result
+              record("NET_NAMESPACE",namespace)
+              def limits():
+                  def restrict():
+                      resource.setrlimit(resource.RLIMIT_CPU,(2,2))
+                      resource.setrlimit(resource.RLIMIT_NOFILE,(32,32))
+                      resource.setrlimit(resource.RLIMIT_AS,(128*1024*1024,128*1024*1024))
+                  code="import json,resource; print(json.dumps([list(resource.getrlimit(x)) for x in (resource.RLIMIT_CPU,resource.RLIMIT_NOFILE,resource.RLIMIT_AS)]))"
+                  p=subprocess.run([python,"-IBS","-c",code],env=empty_env,stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=5,preexec_fn=restrict)
+                  got=json.loads(p.stdout)
+                  check(got==[[2,2],[32,32],[134217728,134217728]],"limits")
+                  return {"cpu_seconds":2,"nofile":32,"address_space_bytes":134217728}
+              record("RESOURCE_LIMITS",limits)
+              def deadline():
+                  p=subprocess.Popen([python,"-IBS","-c","import time; time.sleep(30)"],env=empty_env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                  timed_out=False
+                  try:
+                      p.wait(timeout=0.5)
+                  except subprocess.TimeoutExpired:
+                      timed_out=True
+                      os.killpg(p.pid,signal.SIGKILL)
+                  finally:
+                      if p.poll() is None:
+                          os.killpg(p.pid,signal.SIGKILL)
+                      p.wait(timeout=5)
+                  check(timed_out and p.returncode==-signal.SIGKILL,"deadline")
+                  try:
+                      os.killpg(p.pid,0)
+                  except ProcessLookupError:
+                      return {"deadline_triggered":True,"child_reaped":True,"process_group_gone":True}
+                  raise RuntimeError("process group still exists")
+              record("DEADLINE_CLEANUP",deadline)
+              def digest_check():
+                  data=canonical({"fixture":"neutral-counter","challenge":challenge,"observations":[1,2,3]})
+                  digest=hashlib.sha256(data).hexdigest()
+                  check(digest!=hashlib.sha256(data+b" ").hexdigest(),"tamper")
+                  return {"fixture_sha256":digest,"tamper_rejected":True}
+              record("DIGEST_TAMPER",digest_check)
+              output={"schema":"neutral.runtime.evidence.v2","purpose":"GENERIC_TEST_EVIDENCE_ONLY","authority":"NONE","fixture_only":True,"challenge":challenge,"identity":identity,"observed_at_utc":dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),"tools":{p:(hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else "UNAVAILABLE") for p in (python,"/usr/bin/docker","/usr/bin/gcc")},"checks":checks}
+              target.write_bytes(canonical(output))
+              return output
+
+          if __name__=="__main__":
+              measure(os.environ, Path("neutral-evidence.json"))
+          PYCODE
+      - name: Sign generic evidence provenance (not application authorization)
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: neutral-evidence.json
+          create-storage-record: false
+      - name: Retain detached bundle and check provenance
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE_PATH"
+          cp -- "$BUNDLE_PATH" neutral-evidence.sigstore.json
+          gh attestation verify neutral-evidence.json --bundle neutral-evidence.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --source-ref refs/heads/main \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/neutral-runtime-evidence-v2.yml" \
+            --deny-self-hosted-runners
+      - name: Export exactly the two public evidence files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: neutral-runtime-evidence-v2
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            neutral-evidence.json
+            neutral-evidence.sigstore.json
+      - name: Refuse success when a neutral probe is blocked or failed
+        shell: bash
+        run: |
+          /usr/bin/python3 -IBS - <<'PYCODE'
+          import json
+          from pathlib import Path
+          d=json.loads(Path("neutral-evidence.json").read_text())
+          for k,v in d["checks"].items(): print(k, v["status"])
+          if not all(v["status"]=="PASS" for v in d["checks"].values()):
+              raise SystemExit("NEUTRAL_RUNTIME_PROBES_INCOMPLETE")
+          print("NEUTRAL_RUNTIME_EVIDENCE_PASS_ONLY")
+          PYCODE
