@@ -1,0 +1,222 @@
+name: Ubuntu public package evidence
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ubuntu-evidence.yml']
+permissions: {}
+jobs:
+  evidence:
+    if: github.ref == 'refs/heads/main' && github.repository == 'UtaHackers/ubuntu-package-evidence' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Measure signed Ubuntu snapshot packages without installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          /usr/bin/python3 -IBS - <<'PYCODE'
+          import datetime as dt, email.utils, hashlib, io, json, lzma, os, posixpath
+          import re, ssl, stat, subprocess, tarfile, tempfile, urllib.request, urllib.error, zipfile
+          from pathlib import Path as P
+          RING=P('/usr/share/keyrings/ubuntu-archive-keyring.gpg')
+          GPG='/usr/bin/gpg'
+          DPKG='/usr/bin/dpkg-deb'
+          BASE='https://snapshot.ubuntu.com/ubuntu/'
+          EXE='usr/lib/cargo/bin/coreutils/timeout'
+          LINK='usr/bin/timeout'
+          IDX='main/binary-amd64/Packages.xz'
+          def check(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def stamp(s): return dt.datetime.strptime(s,'%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+          def dump(o): return (json.dumps(o,indent=2,sort_keys=True)+'\n').encode()
+          def trusted(p):
+              s=p.lstat()
+              check(s.st_uid==0 and stat.S_ISREG(s.st_mode) and not s.st_mode&0o022,'Check independent host file '+str(p))
+          class Restricted(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,hdrs,newurl):
+                  check(newurl.startswith(BASE),'Refusing redirect outside Ubuntu Snapshot')
+                  return super().redirect_request(req,fp,code,msg,hdrs,newurl)
+          def fetch(url,limit):
+              check(url.startswith(BASE),'unexpected source')
+              print('GET',url,flush=True)
+              opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),Restricted(),
+                  urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+              with opener.open(url,timeout=60) as res:
+                  check(res.status==200 and res.url.startswith(BASE),'unexpected HTTP response')
+                  data=res.read(limit+1)
+              check(0<len(data)<=limit,'bad length')
+              return data
+          def signed(data,ring):
+              check(data.startswith(b'-----BEGIN PGP SIGNED MESSAGE-----\n') and
+                    data.count(b'-----BEGIN PGP SIGNATURE-----')==1 and data.rstrip().endswith(b'-----END PGP SIGNATURE-----'),'invalid InRelease')
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=P(tmp)
+                  (p/'public.gpg').write_bytes(ring)
+                  (p/'InRelease').write_bytes(data)
+                  args=[GPG,'--no-options','--homedir',tmp,'--batch','--no-auto-key-retrieve','--no-default-keyring',
+                        '--keyring',str(p/'public.gpg'),'--status-fd','1','--output',str(p/'Release'),'--decrypt',str(p/'InRelease')]
+                  res=subprocess.run(args,env={'PATH':'/usr/bin:/bin','LANG':'C'},capture_output=True,timeout=40)
+                  status=res.stdout.decode('ascii','replace')
+                  valid=[s.split() for s in status.splitlines() if s.startswith('[GNUPG:] VALIDSIG ')]
+                  check(res.returncode==0 and len(valid)==1 and not re.search(r'\[GNUPG:\] (BADSIG|ERRSIG|NO_PUBKEY|REVKEYSIG|EXPKEYSIG|EXPSIG|FAILURE)',status),
+                        'signature denied by trusted system archive keyring '+res.stderr.decode(errors='replace')[-300:])
+                  v=valid[0]
+                  check(len(v)>=11 and v[9] in ('8','9','10') and re.fullmatch('[A-F0-9]{40,64}',v[2]),'unsupported signature')
+                  return (p/'Release').read_text(),v[2],int(v[4])
+          def release(plain,suite,when,epoch):
+              for k,value in [('Origin','Ubuntu'),('Suite',suite),('Codename','resolute')]:
+                  check(re.findall('^'+k+': (.+)$',plain,re.M)==[value],'release '+k)
+              issued=email.utils.parsedate_to_datetime(re.search('^Date: (.+)$',plain,re.M)[1])
+              time=stamp(when)
+              check(issued<=time and epoch<=time.timestamp()+600 and abs(epoch-issued.timestamp())<=86400,'inconsistent timestamp')
+              exp=re.search('^Valid-Until: (.+)$',plain,re.M)
+              if exp: check(time<=email.utils.parsedate_to_datetime(exp[1]),'index expired at snapshot')
+              section=re.split(r'\nSHA256:[ \t]*\n',plain,1)[1]
+              section=re.split(r'\n\S',section,1)[0]
+              rows=[l.split() for l in section.splitlines() if l.split() and l.split()[-1]==IDX]
+              check(len(rows)==1 and len(rows[0])==3,'index absent or ambiguous')
+              digest,size,_=rows[0]
+              return digest,int(size),issued.isoformat()
+          def package(idx,name,version,arch):
+              found=[]
+              with lzma.open(io.BytesIO(idx),'rt',encoding='utf-8') as stream:
+                  index=stream.read(100_000_001)
+                  check(len(index)<=100_000_000,'index too large')
+                  for stanza in index.split('\n\n'):
+                      if not stanza.startswith('Package: '+name+'\n'): continue
+                      row=dict(l.split(': ',1) for l in stanza.splitlines() if l[:1]!=' ' and ': ' in l)
+                      if row['Version']==version and row['Architecture']==arch: found.append(row)
+              check(len(found)<=1,'ambiguous package')
+              if not found:return None
+              r=found[0]
+              path=r['Filename']
+              check(re.fullmatch(r'pool/main/[a-z0-9+.-]+/[a-z0-9+.-]+/[a-z0-9_+.~:-]+\.deb',path)
+                    and '..' not in path and path.split('/')[-1]==f'{name}_{version}_{arch}.deb','unexpected pool path')
+              return path,r['SHA256'],int(r['Size'])
+          def payload(path,binary):
+              raw=subprocess.run([DPKG,'--fsys-tarfile',str(path)],env={'PATH':'/usr/bin:/bin','LANG':'C'},
+                                 check=True,timeout=60,capture_output=True).stdout
+              with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as t:
+                  def norm(s): return s[2:] if s.startswith('./') else s
+                  items={norm(m.name):m for m in t}
+                  check(len(items)==len(t.getmembers()),'duplicate archive path')
+                  target=EXE if binary else LINK
+                  m=items[target]
+                  record=dict(path=target,uid=m.uid,gid=m.gid,mode=oct(m.mode),link=m.linkname,mtime=m.mtime)
+                  check(m.uid==m.gid==0,'unexpected owner')
+                  if not binary:
+                      check(m.issym() and m.linkname=='../lib/cargo/bin/coreutils/timeout' and
+                            posixpath.normpath(posixpath.join('usr/bin',m.linkname))==EXE,'link layout mismatch')
+                  else:
+                      seen=set()
+                      while m.islnk():
+                          check(m.name not in seen and len(seen)<32,'hardlink cycle')
+                          seen.add(m.name)
+                          m=items[norm(m.linkname)]
+                      check(m.isreg() and m.uid==m.gid==0 and m.mode==0o755 and record['mode']=='0o755','unexpected file mode')
+                      digest=sha(t.extractfile(m).read())
+                      record.update(fileSHA256=digest,regularMember=m.name,bytes=m.size)
+                      print('PUBLIC_PACKAGE_BINARY_SHA256',digest)
+                  return record
+          def collect(out,ring,label,when,suites,name,version,arch,binary):
+              for suite in suites:
+                  root=BASE+when+'/'
+                  head=root+'dists/'+suite+'/'
+                  try: sig=fetch(head+'InRelease',2_000_000)
+                  except urllib.error.HTTPError as e:
+                      if e.code==404:continue
+                      raise
+                  plain,key,epoch=signed(sig,ring)
+                  digest,size,date=release(plain,suite,when,epoch)
+                  idx=fetch(head+IDX,32_000_000)
+                  check(len(idx)==size and sha(idx)==digest,'index mismatch')
+                  result=package(idx,name,version,arch)
+                  if not result:continue
+                  path,pinDeb,size=result
+                  deb=fetch(root+path,64_000_000)
+                  check(len(deb)==size and sha(deb)==pinDeb,'deb mismatch')
+                  folder=out/label
+                  folder.mkdir()
+                  (folder/'InRelease').write_bytes(sig)
+                  (folder/'Packages.xz').write_bytes(idx)
+                  local=folder/path.split('/')[-1]
+                  local.write_bytes(deb)
+                  meta=payload(local,binary)
+                  print(label,'checked',key,flush=True)
+                  return dict(snapshot=when,suite=suite,source=head+'InRelease',date=date,signatureEpoch=epoch,
+                              signingFingerprint=key,index=IDX,indexSHA256=digest,packagePath=path,packageSHA256=pinDeb,payload=meta)
+              raise ValueError('Exact version missing in selected snapshot: '+name+' '+version+' '+when)
+          def main():
+              old='20261210T120000Z'
+              new='20261220T120000Z'
+              check(os.geteuid()!=0,'do not run as root')
+              check(stamp(old)<stamp(new)<=dt.datetime.now(dt.timezone.utc),'check snapshot dates')
+              os.umask(0o077)
+              for p in (RING,P(GPG),P(DPKG)): trusted(p)
+              ring=RING.read_bytes()
+              out=P(tempfile.mkdtemp(prefix='ubuntu-public-'))
+              (out/'ubuntu-archive-keyring.gpg').write_bytes(ring)
+              meta={'keyringSHA256':sha(ring),'purpose':'Public historical package measurements for independent review only',
+                    'runnerImage':os.environ.get('ImageVersion'),'repository':os.environ['GITHUB_REPOSITORY'],
+                    'commit':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],'attempt':os.environ['GITHUB_RUN_ATTEMPT']}
+              tasks=[('old',old,['resolute-updates','resolute-security'],'rust-coreutils','0.10.0-1ubuntu2~26.04.1','amd64',True),
+                     ('new',new,['resolute-security','resolute-updates'],'rust-coreutils','0.10.0-1ubuntu2~26.04.2','amd64',True),
+                     ('link',new,['resolute'],'coreutils-from-uutils','0.0.0~ubuntu25','all',False)]
+              for task in tasks:
+                  meta[task[0]]=collect(out,ring,*task)
+              (out/'REVIEW.json').write_bytes(dump(meta))
+              listing={str(p.relative_to(out)):sha(p.read_bytes())for p in out.rglob('*') if p.is_file()}
+              (out/'MANIFEST.sha256').write_text(''.join(f'{listing[k]}  {k}\n' for k in sorted(listing)))
+              dest=P('ubuntu-evidence.zip')
+              with zipfile.ZipFile(dest,'x',zipfile.ZIP_STORED) as z:
+                  for f in sorted(out.rglob('*')):
+                      if f.is_file():z.write(f,str(f.relative_to(out)))
+              with zipfile.ZipFile(dest) as z:
+                  check(z.testzip() is None and len(z.namelist())==12 and all(sha(z.read(k))==v for k,v in listing.items()),'readback')
+              print('ARCHIVE',dest,'\nSHA256',sha(dest.read_bytes()),'\nKEYRING_SHA256',sha(ring))
+              print('ARCHIVE_SIGNERS',sorted({meta[k]['signingFingerprint'] for k in ('old','new','link')}))
+              print('PUBLIC_MEASUREMENTS_COMPLETE_REVIEW_REQUIRED')
+          if __name__=='__main__':
+              try:main()
+              except Exception as e:raise SystemExit('BLOCKED: '+str(e))
+          PYCODE
+      - name: Attest the public evidence archive
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ubuntu-evidence.zip
+          create-storage-record: false
+      - name: Retain bundle and verify provenance
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE_PATH"
+          cp -- "$BUNDLE_PATH" ubuntu-evidence.sigstore.json
+          gh attestation verify ubuntu-evidence.zip --bundle ubuntu-evidence.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ubuntu-evidence.yml" \
+            --deny-self-hosted-runners
+          sha256sum ubuntu-evidence.zip
+          echo "Source commit $GITHUB_SHA"
+      - name: Export public files for offline review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ubuntu-offline-evidence
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            ubuntu-evidence.zip
+            ubuntu-evidence.sigstore.json
