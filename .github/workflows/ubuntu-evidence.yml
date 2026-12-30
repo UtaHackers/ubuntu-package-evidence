@@ -26,7 +26,9 @@ jobs:
           import datetime as dt, email.utils, hashlib, io, json, lzma, os, posixpath
           import re, ssl, stat, subprocess, tarfile, tempfile, urllib.request, urllib.error, zipfile
           from pathlib import Path as P
-          RING=P('/usr/share/keyrings/ubuntu-archive-keyring.gpg')
+          RINGS=(P('/etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg'),
+                 P('/usr/share/keyrings/ubuntu-archive-keyring.gpg'))
+          ARCHIVE_SIGNER='F6ECB3762474EDA9D21B7022871920D1991BC93C'
           GPG='/usr/bin/gpg'
           DPKG='/usr/bin/dpkg-deb'
           BASE='https://snapshot.ubuntu.com/ubuntu/'
@@ -38,9 +40,35 @@ jobs:
           def sha(b): return hashlib.sha256(b).hexdigest()
           def stamp(s): return dt.datetime.strptime(s,'%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
           def dump(o): return (json.dumps(o,indent=2,sort_keys=True)+'\n').encode()
+          def check_meta(path,s,directory=False):
+              kind=stat.S_ISDIR if directory else stat.S_ISREG
+              detail=f'{path} uid={s.st_uid} gid={s.st_gid} mode={oct(s.st_mode)}'
+              check(kind(s.st_mode),'unexpected object type '+detail)
+              check(s.st_uid==0,'unexpected owner '+detail)
+              check((s.st_mode & 0o022)==0,'unsafe write permissions '+detail)
           def trusted(p):
+              for parent in reversed(p.parents):
+                  check_meta(parent,parent.lstat(),True)
               s=p.lstat()
-              check(s.st_uid==0 and stat.S_ISREG(s.st_mode) and not s.st_mode&0o022,'Check independent host file '+str(p))
+              check_meta(p,s)
+              return s
+          def read_keyring():
+              for path in RINGS:
+                  try:
+                      s=trusted(path)
+                  except (FileNotFoundError,ValueError) as e:
+                      print('REJECTED_KEYRING',str(e),flush=True)
+                      continue
+                  with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+                      opened=os.fstat(f.fileno())
+                      check_meta(path,opened)
+                      check(os.path.samestat(s,opened),'keyring replaced')
+                      data=f.read(2_000_001)
+                      check(0<len(data)==opened.st_size<=2_000_000,'keyring size')
+                      check(os.path.samestat(opened,trusted(path)),'keyring changed')
+                  print('ARCHIVE_KEYRING',path,sha(data),flush=True)
+                  return data,str(path)
+              raise ValueError('No protected system Ubuntu archive keyring')
           class Restricted(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,req,fp,code,msg,hdrs,newurl):
                   check(newurl.startswith(BASE),'Refusing redirect outside Ubuntu Snapshot')
@@ -71,6 +99,7 @@ jobs:
                         'signature denied by trusted system archive keyring '+res.stderr.decode(errors='replace')[-300:])
                   v=valid[0]
                   check(len(v)>=11 and v[9] in ('8','9','10') and re.fullmatch('[A-F0-9]{40,64}',v[2]),'unsupported signature')
+                  check(v[2]==ARCHIVE_SIGNER,'unexpected Ubuntu archive signer '+v[2])
                   return (p/'Release').read_text(),v[2],int(v[4])
           def release(plain,suite,when,epoch):
               for k,value in [('Origin','Ubuntu'),('Suite',suite),('Codename','resolute')]:
@@ -161,11 +190,11 @@ jobs:
               check(os.geteuid()!=0,'do not run as root')
               check(stamp(old)<stamp(new)<=dt.datetime.now(dt.timezone.utc),'check snapshot dates')
               os.umask(0o077)
-              for p in (RING,P(GPG),P(DPKG)): trusted(p)
-              ring=RING.read_bytes()
+              for p in (P(GPG),P(DPKG)): trusted(p)
+              ring,ring_path=read_keyring()
               out=P(tempfile.mkdtemp(prefix='ubuntu-public-'))
               (out/'ubuntu-archive-keyring.gpg').write_bytes(ring)
-              meta={'keyringSHA256':sha(ring),'purpose':'Public historical package measurements for independent review only',
+              meta={'systemKeyring':ring_path,'keyringSHA256':sha(ring),'purpose':'Public historical package measurements for independent review only',
                     'runnerImage':os.environ.get('ImageVersion'),'repository':os.environ['GITHUB_REPOSITORY'],
                     'commit':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],'attempt':os.environ['GITHUB_RUN_ATTEMPT']}
               tasks=[('old',old,['resolute-updates','resolute-security'],'rust-coreutils','0.10.0-1ubuntu2~26.04.1','amd64',True),
